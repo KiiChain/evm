@@ -19,6 +19,7 @@ import (
 	evmtypes "github.com/cosmos/evm/x/vm/types"
 	"github.com/cosmos/evm/x/vm/types/mocks"
 
+	sdkmath "cosmossdk.io/math"
 	storetypes "cosmossdk.io/store/types"
 
 	sdktestutil "github.com/cosmos/cosmos-sdk/testutil"
@@ -254,9 +255,10 @@ func TestAfterBalanceChangeSkips32ByteAddress(t *testing.T) {
 
 	bankKeeper := cmnmocks.NewBankKeeper(t)
 	precisebankModuleAccAddr := authtypes.NewModuleAddress(precisebanktypes.ModuleName)
+	// The address is skipped before the blocked-address check, so it may never be consulted
 	bankKeeper.Mock.On("BlockedAddr", mock.AnythingOfType("types.AccAddress")).Return(func(addr sdk.AccAddress) bool {
 		return addr.Equals(precisebankModuleAccAddr)
-	})
+	}).Maybe()
 	bhf := cmn.NewBalanceHandlerFactory(bankKeeper)
 	bh := bhf.NewBalanceHandler()
 	bh.BeforeBalanceChange(ctx)
@@ -279,6 +281,67 @@ func TestAfterBalanceChangeSkips32ByteAddress(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, "11", stateDB.GetBalance(trailing20).String())
+}
+
+func TestAfterBalanceChangeSkipsNonEVMAddresses(t *testing.T) {
+	testCases := []struct {
+		name   string
+		length int
+	}{
+		{name: "1 byte", length: 1},
+		{name: "19 bytes", length: 19},
+		{name: "20 bytes", length: common.AddressLength},
+		{name: "21 bytes", length: 21},
+		{name: "32 bytes", length: 32},
+		{name: "255 bytes", length: 255},
+	}
+
+	for _, tc := range testCases {
+		for _, eventType := range []string{banktypes.EventTypeCoinSpent, banktypes.EventTypeCoinReceived, precisebanktypes.EventTypeFractionalBalanceChange} {
+			t.Run(tc.name+"/"+eventType, func(t *testing.T) {
+				setupBalanceHandlerTest(t)
+
+				storeKey := storetypes.NewKVStoreKey("test")
+				tKey := storetypes.NewTransientStoreKey("test_t")
+				ctx := sdktestutil.DefaultContext(storeKey, tKey)
+				stateDB := statedb.New(ctx, mocks.NewEVMKeeper(), statedb.NewEmptyTxConfig())
+
+				addr := sdk.AccAddress(make([]byte, tc.length))
+				for i := range addr {
+					addr[i] = byte(i + 1)
+				}
+				evmAddr := common.BytesToAddress(addr.Bytes())
+				stateDB.AddBalance(evmAddr, uint256.NewInt(5), tracing.BalanceChangeUnspecified)
+
+				bankKeeper := cmnmocks.NewBankKeeper(t)
+				bankKeeper.Mock.On("BlockedAddr", mock.AnythingOfType("types.AccAddress")).Return(false).Maybe()
+				bh := cmn.NewBalanceHandlerFactory(bankKeeper).NewBalanceHandler()
+				bh.BeforeBalanceChange(ctx)
+
+				coins := sdk.NewCoins(sdk.NewInt64Coin(evmtypes.GetEVMCoinDenom(), 3))
+				switch eventType {
+				case banktypes.EventTypeCoinSpent:
+					ctx.EventManager().EmitEvent(banktypes.NewCoinSpentEvent(addr, coins))
+				case banktypes.EventTypeCoinReceived:
+					ctx.EventManager().EmitEvent(banktypes.NewCoinReceivedEvent(addr, coins))
+				default:
+					ctx.EventManager().EmitEvent(precisebanktypes.NewEventFractionalBalanceChange(addr, sdkmath.NewInt(0), sdkmath.NewInt(3)))
+				}
+
+				require.NoError(t, bh.AfterBalanceChange(ctx, stateDB))
+
+				expectedBalance := "5"
+				if tc.length == common.AddressLength {
+					if eventType == banktypes.EventTypeCoinSpent {
+						expectedBalance = "2"
+					} else {
+						expectedBalance = "8"
+					}
+				}
+				require.Equal(t, expectedBalance, stateDB.GetBalance(evmAddr).String())
+			})
+		}
+	}
 }
 
 func TestAfterBalanceChangeErrors(t *testing.T) {
