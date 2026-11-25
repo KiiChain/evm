@@ -7,6 +7,7 @@ jobs:
   triage:
     runs-on: ubuntu-latest
     permissions:
+      contents: read # labeler fetches .github/labeler.yml through the API
       pull-requests: write # For reading the PR and adding the label    
     steps:
       - uses: actions/labeler@v5
